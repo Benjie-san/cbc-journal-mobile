@@ -491,7 +491,7 @@ export default function JournalListScreen() {
 
                 <View style={styles.todayInfo}>
                   <Text style={[styles.todayTitle, { color: colors.text }]}>
-                    Today's Passage
+                    Today&apos;s Passage
                   </Text>
                   {todayLoading ? (
                     <Text style={[styles.todaySubtle, { color: mutedText }]}>

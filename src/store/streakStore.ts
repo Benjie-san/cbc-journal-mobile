@@ -140,10 +140,10 @@ export const useStreakStore = create<StreakState>((set, get) => ({
     set({ hydrated: true });
   },
   bootstrapFromServer: async (data) => {
-    const state = get();
-    if (!state.hydrated) {
+    if (!get().hydrated) {
       await get().hydrate();
     }
+    const state = get();
     const serverNext = {
       currentStreak: data.currentStreak ?? 0,
       longestStreak: data.longestStreak ?? 0,
