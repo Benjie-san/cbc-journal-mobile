@@ -293,6 +293,14 @@ export default function JournalEditor(props: EditorProps) {
         [pinPassage]
     );
 
+    const leaveEditor = useCallback(() => {
+        if (router.canGoBack()) {
+            router.back();
+        } else {
+            router.replace("/(tabs)");
+        }
+    }, [router]);
+
     const labelText = {
         title: isSermonNote ? "Theme" : "Title",
         question: isSermonNote ? "Question" : "Question",
@@ -380,11 +388,11 @@ export default function JournalEditor(props: EditorProps) {
             try {
                 if (props.mode === "create") {
                     if (!hasEntryContent) {
-                        if (navigateBack) router.back();
+                        if (navigateBack) leaveEditor();
                         return;
                     }
                     if (autoCreatedId.current) {
-                        if (navigateBack) router.back();
+                        if (navigateBack) leaveEditor();
                         return;
                     }
                     const entry = await createJournal({
@@ -396,7 +404,7 @@ export default function JournalEditor(props: EditorProps) {
                     });
                     autoCreatedId.current = entry._id;
                     if (navigateBack) {
-                        router.back();
+                        leaveEditor();
                     } else {
                         router.replace({
                             pathname: "/journal/edit",
@@ -413,7 +421,7 @@ export default function JournalEditor(props: EditorProps) {
                     content,
                 });
                 if (navigateBack) {
-                    router.back();
+                    leaveEditor();
                 }
             } finally {
                 exitSaveInFlight.current = false;
@@ -431,6 +439,7 @@ export default function JournalEditor(props: EditorProps) {
             tags,
             title,
             updateJournal,
+            leaveEditor,
         ]
     );
 
@@ -744,7 +753,7 @@ export default function JournalEditor(props: EditorProps) {
             content,
         });
         if (ok) {
-            router.back();
+            leaveEditor();
         }
         }
     };

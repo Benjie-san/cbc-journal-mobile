@@ -41,6 +41,14 @@ export default function SignupScreen() {
         router.push({ pathname: "/legal", params: { title, url } });
     };
 
+    const leaveSignup = () => {
+        if (router.canGoBack()) {
+            router.back();
+        } else {
+            router.replace("/(auth)");
+        }
+    };
+
     const passwordChecks = useMemo(() => {
         const hasMinLength = pass.length >= 8;
         const hasLetter = /[A-Za-z]/.test(pass);
@@ -102,7 +110,7 @@ export default function SignupScreen() {
 
     return (
         <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
-        <Pressable style={styles.backButton} onPress={() => router.back()}>
+        <Pressable style={styles.backButton} onPress={leaveSignup}>
             <Ionicons name="chevron-back" size={22} color={colors.text} />
         </Pressable>
         <View style={{ height: 20 }} />

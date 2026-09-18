@@ -6,6 +6,8 @@ import {
   Text,
   FlatList,
   Modal,
+  BackHandler,
+  Platform,
   Pressable,
   StyleSheet,
 } from "react-native";
@@ -106,6 +108,24 @@ export default function JournalListScreen() {
     useCallback(() => {
       loadJournals();
     }, [loadJournals])
+  );
+
+  useFocusEffect(
+    useCallback(() => {
+      if (Platform.OS !== "android") return;
+
+      const onBackPress = () => {
+        // Home is the root screen after login; consume the event after asking
+        // Android to close the app instead of dispatching an unhandled GO_BACK.
+        BackHandler.exitApp();
+        return true;
+      };
+      const subscription = BackHandler.addEventListener(
+        "hardwareBackPress",
+        onBackPress
+      );
+      return () => subscription.remove();
+    }, [])
   );
 
   const loadTodayPassage = useCallback(async () => {
