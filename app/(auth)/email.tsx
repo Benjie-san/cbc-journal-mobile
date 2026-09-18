@@ -54,7 +54,7 @@ export default function EmailAuthScreen() {
         setNotice({
             title: "Login Error",
             message: isInvalidCredentials
-                ? "Email or password is incorrect."
+                ? "Email or password is incorrect, or the account no longer exists."
                 : isRateLimited
                 ? "Too many attempts. Try again later."
                 : isNetworkError

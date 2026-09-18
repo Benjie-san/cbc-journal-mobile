@@ -78,7 +78,7 @@ export default function AuthIndex() {
             setNotice({
                 title: "Login Error",
                 message: isInvalidCredentials
-                    ? "Email or password is incorrect."
+                    ? "Email or password is incorrect, or the account no longer exists."
                     : isRateLimited
                     ? "Too many attempts. Try again later."
                     : isNetworkError
@@ -108,13 +108,25 @@ export default function AuthIndex() {
             setAuthLoading(true, "Processing...");
             await sendPasswordResetEmail(auth, resetEmail.trim());
             setNotice({
-                title: "Email sent",
-                message: "Check your inbox to reset your password.",
+                title: "Check your email",
+                message: "If an account exists, a reset link was sent; check spam.",
             });
         } catch (err: any) {
+            const code = err?.code ?? "";
+            const hidesAccountExistence = code === "auth/user-not-found";
+            const message =
+                code === "auth/invalid-email"
+                    ? "Enter a valid email address."
+                    : hidesAccountExistence
+                    ? "If an account exists, a reset link was sent; check spam."
+                    : code === "auth/too-many-requests"
+                    ? "Too many requests. Try again later."
+                    : code === "auth/network-request-failed"
+                    ? "Network error. Check your connection and try again."
+                    : "Unable to send reset email. Try again.";
             setNotice({
-                title: "Reset failed",
-                message: err?.message ?? "Unable to send reset email.",
+                title: hidesAccountExistence ? "Check your email" : "Reset failed",
+                message,
             });
         } finally {
             setAuthLoading(false);

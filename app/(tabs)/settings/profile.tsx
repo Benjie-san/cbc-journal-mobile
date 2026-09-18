@@ -11,8 +11,9 @@ import { useAuthStore } from "../../../src/store/authStore";
 import { useStreakStore } from "../../../src/store/streakStore";
 import { clearLocalJournals } from "../../../src/db/localDb";
 import { deleteSecureItem } from "../../../src/storage/secureStorage";
-import { apiPost } from "../../../src/api/client";
+import { apiGet, apiPost } from "../../../src/api/client";
 import { ACCENT_COLOR } from "../../../src/theme";
+import { router } from "expo-router";
 
 export default function ProfileScreen() {
   const { colors } = useTheme();
@@ -22,6 +23,7 @@ export default function ProfileScreen() {
   const resetStreak = useStreakStore((state) => state.reset);
   const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
   const [deleteConfirmation, setDeleteConfirmation] = useState("");
+  const [deletingAccount, setDeletingAccount] = useState(false);
   const isDeleteMatch = deleteConfirmation.trim().toUpperCase() === "DELETE ACCOUNT";
 
   const userEmail = auth.currentUser?.email ?? "Unknown";
@@ -50,18 +52,83 @@ export default function ProfileScreen() {
     [journals]
   );
 
-  const handleDeleteAccount = async () => {
+  const isUserAlreadyGone = (error: any) => {
+    const message = error?.data?.error ?? error?.message;
+    return error?.status === 404 && message === "User not found";
+  };
+
+  const confirmDeletionAfterUncertainResponse = async () => {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 750));
+      try {
+        await apiGet("/me", true, 5000);
+      } catch (error) {
+        if (isUserAlreadyGone(error)) return true;
+      }
+    }
+    return false;
+  };
+
+  const clearDeletedAccountState = async () => {
     try {
-      await apiPost("/auth/delete", {}, true, 6000);
       await signOut(auth);
+    } catch {
+      // Continue clearing local state even if Firebase sign-out is unavailable.
+    }
+    try {
       await deleteSecureItem("backendToken");
+    } catch {
+      // Best-effort cleanup.
+    }
+    try {
       await AsyncStorage.removeItem("authToken");
+    } catch {
+      // Best-effort cleanup.
+    }
+    try {
       await clearLocalJournals();
-      resetStore();
+    } catch {
+      // Best-effort cleanup.
+    }
+    resetStore();
+    try {
       await resetStreak();
-      resetAuth();
+    } catch {
+      // Best-effort cleanup.
+    }
+    resetAuth();
+  };
+
+  const handleDeleteAccount = async () => {
+    if (deletingAccount) return;
+    setDeletingAccount(true);
+    try {
+      let deleted = false;
+      try {
+        await apiPost("/auth/delete", {}, true, 30000);
+        deleted = true;
+      } catch (error: any) {
+        const isAmbiguous = error?.status === 0 || error?.status === 404;
+        if (!isAmbiguous) throw error;
+        deleted = await confirmDeletionAfterUncertainResponse();
+        if (!deleted) {
+          throw new Error("Deletion could not be confirmed. Please try again.");
+        }
+      }
+
+      if (!deleted) throw new Error("Deletion could not be confirmed.");
+      await clearDeletedAccountState();
+      setDeletingAccount(false);
+      router.replace("/(auth)");
+      Alert.alert("Account deleted", "Your account and local data were removed.");
     } catch (err: any) {
-      Alert.alert("Delete failed", err?.message ?? "Unable to delete account.");
+      setDeletingAccount(false);
+      Alert.alert(
+        "Delete failed",
+        err?.message === "Deletion could not be confirmed. Please try again."
+          ? err.message
+          : "Unable to delete account. Check your connection and try again."
+      );
     }
   };
 
@@ -103,6 +170,7 @@ export default function ProfileScreen() {
       <Pressable
         style={styles.deleteButton}
         onPress={() => setDeleteAccountOpen(true)}
+        disabled={deletingAccount}
       >
         <Ionicons name="trash-outline" size={18} color="#d92d20" />
         <Text style={styles.deleteButtonText}>Delete account</Text>
@@ -112,7 +180,9 @@ export default function ProfileScreen() {
         visible={deleteAccountOpen}
         transparent
         animationType="fade"
-        onRequestClose={() => setDeleteAccountOpen(false)}
+        onRequestClose={() => {
+          if (!deletingAccount) setDeleteAccountOpen(false);
+        }}
       >
         <View style={styles.modalBackdrop}>
           <View style={[styles.modalCard, { backgroundColor: colors.card }]}>
@@ -138,23 +208,28 @@ export default function ProfileScreen() {
                 styles.modalAction,
                 styles.modalActionPrimary,
                 !isDeleteMatch && styles.modalActionDisabled,
+                deletingAccount && styles.modalActionDisabled,
               ]}
               onPress={() => {
-                if (!isDeleteMatch) return;
-                setDeleteAccountOpen(false);
-                setDeleteConfirmation("");
-                handleDeleteAccount();
+                if (!isDeleteMatch || deletingAccount) return;
+                void handleDeleteAccount();
               }}
-              disabled={!isDeleteMatch}
+              disabled={!isDeleteMatch || deletingAccount}
             >
-              <Text style={styles.modalActionPrimaryText}>Delete</Text>
+              <Text style={styles.modalActionPrimaryText}>
+                {deletingAccount ? "Deleting..." : "Delete"}
+              </Text>
             </Pressable>
             <Pressable
-              style={styles.modalCancel}
+              style={[
+                styles.modalCancel,
+                deletingAccount && styles.modalActionDisabled,
+              ]}
               onPress={() => {
                 setDeleteAccountOpen(false);
                 setDeleteConfirmation("");
               }}
+              disabled={deletingAccount}
             >
               <Text style={[styles.modalCancelText, { color: colors.text }]}>
                 Cancel
