@@ -349,6 +349,14 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
 
             const pending = await getPendingLocalJournals();
             const conflictIds = new Set<string>();
+            const persistedConflicts = pending.filter(
+                (entry) => entry.syncStatus === "conflict"
+            );
+            const activeConflictId = get().conflict?.id;
+            for (const entry of persistedConflicts) {
+                if (entry.serverId) conflictIds.add(entry.serverId);
+            }
+            let newlyDetectedConflict: JournalConflict | null = null;
 
             for (const entry of pending) {
                 const localId = entry.localId ?? entry._id;
@@ -361,6 +369,12 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
                 };
                 const clientId = entry.localId ?? entry._id;
                 const createPayload = { ...basePayload, clientId };
+
+                if (entry.syncStatus === "conflict") {
+                    // A conflict is an explicit user decision state. Keep the local
+                    // payload intact and never send it again during background sync.
+                    continue;
+                }
 
                 if (entry.syncStatus === "pending_create") {
                     if (entry.deleted && !serverId) {
@@ -441,14 +455,14 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
                             if (serverId) {
                                 conflictIds.add(serverId);
                             }
-                            set({
-                                conflict: {
-                                    id: entry._id,
-                                    serverVersion: err.data.serverVersion,
-                                    serverEntry: err.data.serverEntry,
-                                    clientPayload: payload,
-                                },
-                            });
+                            const conflict: JournalConflict = {
+                                id: entry._id,
+                                serverVersion: err.data.serverVersion,
+                                serverEntry: err.data.serverEntry,
+                                clientPayload: basePayload,
+                            };
+                            set({ conflict });
+                            newlyDetectedConflict = conflict;
                             continue;
                         }
                         throw err;
@@ -497,16 +511,47 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
 
             const active = await apiGet("/journals", true, SYNC_TIMEOUT_MS);
             const deleted = await apiGet("/journals/trash", true, SYNC_TIMEOUT_MS);
+            const downloadedById = new Map<string, JournalEntry>();
             for (const entry of [...active, ...deleted]) {
+                downloadedById.set(entry._id, entry);
                 if (conflictIds.has(entry._id)) continue;
                 await upsertJournalFromServer(entry);
             }
+
+            const conflictEntry =
+                persistedConflicts.find((entry) => entry._id === activeConflictId) ??
+                persistedConflicts[0];
+            const conflictServer = conflictEntry?.serverId
+                ? downloadedById.get(conflictEntry.serverId)
+                : undefined;
+            const reconstructedConflict: JournalConflict | null =
+                conflictEntry && conflictServer
+                    ? {
+                        id: conflictEntry._id,
+                        serverVersion: conflictServer.version,
+                        serverEntry: {
+                            title: conflictServer.title,
+                            scriptureRef: conflictServer.scriptureRef,
+                            content: conflictServer.content,
+                            tags: conflictServer.tags,
+                            updatedAt: conflictServer.updatedAt,
+                            createdAt: conflictServer.createdAt,
+                        },
+                        clientPayload: {
+                            title: conflictEntry.title,
+                            scriptureRef: conflictEntry.scriptureRef,
+                            content: conflictEntry.content,
+                            tags: conflictEntry.tags ?? [],
+                        },
+                    }
+                    : null;
 
             const localActive = await getLocalJournals(false);
             const localTrash = await getLocalJournals(true);
             set({
                 journals: localActive,
                 trash: localTrash,
+                conflict: reconstructedConflict ?? newlyDetectedConflict ?? get().conflict,
                 syncing: false,
                 lastSyncAt: new Date().toISOString(),
                 isOnline: true,
