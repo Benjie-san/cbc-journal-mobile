@@ -4,21 +4,58 @@ import { auth } from "../firebase/config";
 import { JournalEntry } from "../types/Journal";
 import {
     createLocalJournal,
-    deleteLocalJournal,
+    acknowledgeJournalCreate,
+    acknowledgeJournalRestore,
+    acknowledgeJournalStatus,
+    acknowledgeJournalWrite,
+    applyServerConflictResolution,
+    deleteLocalJournalIfCurrent,
     getLocalJournals,
+    getLocalJournal,
     getPendingLocalJournals,
     initDb,
     updateLocalJournal,
     updateLocalJournalPassageRef,
     updateLocalJournalMeta,
+    markJournalConflict,
     upsertJournalFromServer,
 } from "../db/localDb";
 import { useStreakStore } from "./streakStore";
 import { getSecureItem, setSecureItem } from "../storage/secureStorage";
 
 let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
+let syncGeneration = 0;
 const SYNC_TIMEOUT_MS = 2500;
 const AUTH_TIMEOUT_MS = 2500;
+
+const normalizedPayload = (entry: Record<string, any>) => ({
+    title: entry.title ?? "",
+    scriptureRef: entry.scriptureRef ?? null,
+    content: {
+        question: entry.content?.question ?? "",
+        observation: entry.content?.observation ?? "",
+        application: entry.content?.application ?? "",
+        prayer: entry.content?.prayer ?? "",
+    },
+    tags: entry.tags ?? [],
+});
+const sameCreatePayload = (submitted: Record<string, any>, returned: JournalEntry) =>
+    JSON.stringify(normalizedPayload(submitted)) === JSON.stringify(normalizedPayload(returned));
+
+const mergeFreshRows = (fresh: JournalEntry[], current: JournalEntry[]) => {
+    const byLocalId = new Map(fresh.map((entry) => [entry.localId ?? entry._id, entry]));
+    for (const entry of current) {
+        const key = entry.localId ?? entry._id;
+        const stored = byLocalId.get(key);
+        if (
+            entry.syncStatus !== "pending_permanent_delete" &&
+            (entry.localRevision ?? 0) > (stored?.localRevision ?? -1)
+        ) {
+            byLocalId.set(key, entry);
+        }
+    }
+    return [...byLocalId.values()];
+};
 
 type JournalConflict = {
     id: string;
@@ -56,7 +93,7 @@ interface JournalStore {
     clearConflict: () => void;
     applyServerEntry: (id: string, serverEntry: JournalConflict["serverEntry"], serverVersion: number) => void;
     resolveConflictKeepMine: (id: string, payload: Partial<JournalEntry>, serverVersion: number) => Promise<void>;
-    replaceJournal: (entry: JournalEntry) => void;
+    replaceJournal: (entry: JournalEntry) => Promise<void>;
     syncJournals: () => Promise<void>;
     reset: () => void;
 }
@@ -100,7 +137,9 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
     loadTrash: async () => {
         try {
             await initDb();
-            const local = await getLocalJournals(true);
+            const local = (await getLocalJournals(true)).filter(
+                (entry) => entry.syncStatus !== "pending_permanent_delete"
+            );
             set({ trash: local });
         } catch (err) {
             console.error("Failed to load local trash:", err);
@@ -144,12 +183,14 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
         const nextSyncStatus =
             journal.syncStatus === "conflict"
                 ? "conflict"
+                : journal.syncStatus === "pending_restore"
+                ? "pending_restore"
                 : journal.serverId
                 ? "pending_update"
                 : "pending_create";
 
         set({ saving: true });
-        await updateLocalJournal(
+        const persisted = await updateLocalJournal(
             localId,
             {
                 title: next.title,
@@ -165,7 +206,9 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
 
         set({
             journals: get().journals.map(j =>
-                j._id === journal._id ? { ...next, syncStatus: nextSyncStatus } : j
+                (j.localId ?? j._id) === localId && (j.localRevision ?? 0) <= (persisted?.localRevision ?? 0)
+                    ? { ...next, ...persisted, syncStatus: persisted?.syncStatus ?? nextSyncStatus }
+                    : j
             ),
             saving: false,
         });
@@ -193,7 +236,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
         await updateLocalJournalPassageRef(localId, passageRef);
         set({
             journals: get().journals.map(j =>
-                j._id === journal._id ? { ...j, passageRef } : j
+                (j.localId ?? j._id) === localId ? { ...j, passageRef } : j
             ),
         });
     },
@@ -205,7 +248,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
         if (!journal) return;
         const localId = journal.localId ?? journal._id;
         const nextSyncStatus = journal.serverId ? "pending_delete" : journal.syncStatus ?? "pending_create";
-        await updateLocalJournal(
+        const persisted = await updateLocalJournal(
             localId,
             {
                 title: journal.title,
@@ -216,12 +259,13 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
                 deleted: true,
                 version: journal.version,
             },
-            nextSyncStatus
+            nextSyncStatus,
+            { explicitIntent: true }
         );
         const next = { ...journal, deleted: true, syncStatus: nextSyncStatus };
         set({
-            journals: get().journals.filter(j => j._id !== journal._id),
-            trash: [next, ...get().trash],
+            journals: get().journals.filter(j => (j.localId ?? j._id) !== localId),
+            trash: [persisted ?? next, ...get().trash.filter(j => (j.localId ?? j._id) !== localId)],
         });
     },
 
@@ -232,7 +276,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
         if (!journal) return;
         const localId = journal.localId ?? journal._id;
         const nextSyncStatus = journal.serverId ? "pending_restore" : "pending_create";
-        await updateLocalJournal(
+        const persisted = await updateLocalJournal(
             localId,
             {
                 title: journal.title,
@@ -243,12 +287,13 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
                 deleted: false,
                 version: journal.version,
             },
-            nextSyncStatus
+            nextSyncStatus,
+            { explicitIntent: true }
         );
-        const next = { ...journal, deleted: false, syncStatus: nextSyncStatus };
+        const next: JournalEntry = { ...journal, deleted: false, syncStatus: nextSyncStatus };
         set({
-            trash: get().trash.filter(j => j._id !== journal._id),
-            journals: [next, ...get().journals],
+            trash: get().trash.filter(j => (j.localId ?? j._id) !== localId),
+            journals: [persisted ?? next, ...get().journals.filter(j => (j.localId ?? j._id) !== localId)],
         });
     },
 
@@ -258,18 +303,22 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
         );
         if (!journal) return;
         const localId = journal.localId ?? journal._id;
-        if (!journal.serverId) {
-            await deleteLocalJournal(localId);
-            set({
-                trash: get().trash.filter(j => j._id !== journal._id),
-            });
-            return;
-        }
-        await updateLocalJournalMeta(localId, {
-            syncStatus: "pending_permanent_delete",
-        });
+        await updateLocalJournal(
+            localId,
+            {
+                title: "",
+                scriptureRef: undefined,
+                passageRef: undefined,
+                tags: [],
+                content: { question: "", observation: "", application: "", prayer: "" },
+                deleted: true,
+                version: journal.version,
+            },
+            "pending_permanent_delete",
+            { explicitIntent: true }
+        );
         set({
-            trash: get().trash.filter(j => j._id !== journal._id),
+            trash: get().trash.filter(j => j._id !== journal._id && j.localId !== localId),
         });
     },
     clearConflict: () => set({ conflict: null }),
@@ -277,7 +326,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
         const journal = get().journals.find(j => j._id === id || j.localId === id);
         if (!journal) return;
         const localId = journal.localId ?? journal._id;
-        updateLocalJournal(
+        applyServerConflictResolution(
             localId,
             {
                 title: serverEntry.title ?? journal.title,
@@ -286,14 +335,13 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
                 tags: serverEntry.tags ?? journal.tags,
                 content: serverEntry.content ?? journal.content,
                 deleted: journal.deleted,
-                version: serverVersion,
             },
-            "synced"
+            serverVersion
         ).catch(() => {});
         set({
             conflict: null,
             journals: get().journals.map(j =>
-                j._id === journal._id
+                (j.localId ?? j._id) === localId
                 ? {
                     ...j,
                     title: serverEntry.title ?? j.title,
@@ -310,44 +358,73 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
         });
     },
     resolveConflictKeepMine: async (id, payload, serverVersion) => {
+        const journal = [...get().journals, ...get().trash].find(j => j._id === id || j.localId === id);
+        const localId = journal?.localId ?? id;
+        const expectedRevision = journal?.localRevision ?? 0;
         set({ saving: true });
         try {
-            const updated = await apiPut(`/journals/${id}`, {
+            const serverId = journal?.serverId ?? journal?._id ?? id;
+            const updated = await apiPut(`/journals/${serverId}`, {
                 ...payload,
                 baseVersion: serverVersion,
             });
-            await upsertJournalFromServer(updated);
+            await acknowledgeJournalWrite(localId, expectedRevision, "conflict", updated);
+            const persisted = await getLocalJournal(localId);
+            const resolved = persisted?.syncStatus === "synced" &&
+                (persisted.localRevision ?? 0) === expectedRevision;
             set({
                 journals: get().journals.map(j =>
-                j._id === id ? { ...updated, passageRef: j.passageRef } : j
+                (j.localId ?? j._id) === localId && resolved ? { ...persisted, passageRef: j.passageRef } : j
                 ),
                 saving: false,
-                conflict: null,
+                conflict: resolved ? null : get().conflict,
             });
         } catch (err) {
             set({ saving: false });
             throw err;
         }
     },
-    replaceJournal: (entry) => {
-        upsertJournalFromServer(entry).catch(() => {});
+    replaceJournal: async (entry) => {
+        const current = [...get().journals, ...get().trash].find(
+            (journal) => journal._id === entry._id || journal.serverId === entry._id
+        );
+        const localId = current?.localId ?? entry.localId ?? entry._id;
+        const expectedRevision = current?.localRevision ?? 0;
+        await upsertJournalFromServer(entry, true, expectedRevision);
+        const persisted = await getLocalJournal(localId);
+        if (!persisted) return;
+        const latestInMemory = [...get().journals, ...get().trash].find(
+            (journal) => (journal.localId ?? journal._id) === localId
+        );
+        if ((latestInMemory?.localRevision ?? expectedRevision) > expectedRevision) return;
+        const replacement = {
+            ...persisted,
+            serverId: entry._id,
+            passageRef: current?.passageRef ?? persisted.passageRef,
+        };
         set({
-            journals: get().journals.map(j =>
-                j._id === entry._id ? { ...entry, passageRef: j.passageRef } : j
-            ),
+            journals: replacement.deleted
+                ? get().journals.filter((j) => (j.localId ?? j._id) !== localId)
+                : [replacement, ...get().journals.filter((j) => (j.localId ?? j._id) !== localId)],
+            trash: replacement.deleted
+                ? [replacement, ...get().trash.filter((j) => (j.localId ?? j._id) !== localId)]
+                : get().trash.filter((j) => (j.localId ?? j._id) !== localId),
         });
     },
     syncJournals: async () => {
         if (get().syncing) return;
+        const generation = syncGeneration;
         set({ syncing: true, syncError: null });
         try {
             const token = await getOrCreateBackendToken();
+            if (generation !== syncGeneration) return;
             if (!token) {
                 set({ syncing: false, isOnline: false, syncError: "Missing token" });
                 return;
             }
 
             const pending = await getPendingLocalJournals();
+            if (generation !== syncGeneration) return;
             const conflictIds = new Set<string>();
             const persistedConflicts = pending.filter(
                 (entry) => entry.syncStatus === "conflict"
@@ -378,7 +455,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
 
                 if (entry.syncStatus === "pending_create") {
                     if (entry.deleted && !serverId) {
-                        await updateLocalJournalMeta(localId, { syncStatus: "synced" });
+                        await updateLocalJournalMeta(localId, { syncStatus: "pending_delete" });
                         continue;
                     }
                     const created = await apiPost(
@@ -387,25 +464,33 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
                         true,
                         SYNC_TIMEOUT_MS
                     );
-                    await updateLocalJournal(
+                    if (generation !== syncGeneration) return;
+                    const matches = sameCreatePayload(createPayload, created);
+                    await acknowledgeJournalCreate(
                         localId,
-                        {
-                            title: created.title,
-                            scriptureRef: created.scriptureRef,
-                            passageRef: entry.passageRef,
-                            tags: created.tags,
-                            content: created.content,
-                            deleted: created.deleted,
-                            version: created.version,
-                        },
-                        "synced"
+                        entry.localRevision ?? 0,
+                        created,
+                        matches
                     );
-                    await updateLocalJournalMeta(localId, {
-                        serverId: created._id,
-                        createdAt: created.createdAt,
-                        updatedAt: created.updatedAt,
-                        lastSavedAt: created.updatedAt ?? created.createdAt,
-                    });
+                    if (!matches) {
+                        const current = await getLocalJournal(localId);
+                        if (current?.syncStatus === "conflict") {
+                            const conflict: JournalConflict = {
+                                id: created._id,
+                                serverVersion: created.version,
+                                serverEntry: created,
+                                clientPayload: {
+                                    title: current.title,
+                                    scriptureRef: current.scriptureRef,
+                                    content: current.content,
+                                    tags: current.tags ?? [],
+                                },
+                            };
+                            conflictIds.add(created._id);
+                            set({ conflict });
+                            newlyDetectedConflict = conflict;
+                        }
+                    }
                     continue;
                 }
 
@@ -417,25 +502,33 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
                             true,
                             SYNC_TIMEOUT_MS
                         );
-                        await updateLocalJournal(
+                        if (generation !== syncGeneration) return;
+                        const matches = sameCreatePayload(createPayload, created);
+                        await acknowledgeJournalCreate(
                             localId,
-                            {
-                                title: created.title,
-                                scriptureRef: created.scriptureRef,
-                                passageRef: entry.passageRef,
-                                tags: created.tags,
-                                content: created.content,
-                                deleted: created.deleted,
-                                version: created.version,
-                            },
-                            "synced"
+                            entry.localRevision ?? 0,
+                            created,
+                            matches
                         );
-                        await updateLocalJournalMeta(localId, {
-                            serverId: created._id,
-                            createdAt: created.createdAt,
-                            updatedAt: created.updatedAt,
-                            lastSavedAt: created.updatedAt ?? created.createdAt,
-                        });
+                        if (!matches) {
+                            const current = await getLocalJournal(localId);
+                            if (current?.syncStatus === "conflict") {
+                                const conflict: JournalConflict = {
+                                    id: created._id,
+                                    serverVersion: created.version,
+                                    serverEntry: created,
+                                    clientPayload: {
+                                        title: current.title,
+                                        scriptureRef: current.scriptureRef,
+                                        content: current.content,
+                                        tags: current.tags ?? [],
+                                    },
+                                };
+                                conflictIds.add(created._id);
+                                set({ conflict });
+                                newlyDetectedConflict = conflict;
+                            }
+                        }
                         continue;
                     }
                     try {
@@ -448,21 +541,35 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
                             true,
                             SYNC_TIMEOUT_MS
                         );
-                        await upsertJournalFromServer(updated);
+                        if (generation !== syncGeneration) return;
+                        await acknowledgeJournalWrite(
+                            localId,
+                            entry.localRevision ?? 0,
+                            "pending_update",
+                            updated
+                        );
                     } catch (err: any) {
+                        if (generation !== syncGeneration) return;
                         if (err?.status === 409 && err?.data?.error === "VERSION_CONFLICT") {
-                            await updateLocalJournalMeta(localId, { syncStatus: "conflict" });
-                            if (serverId) {
+                            const conflicted = serverId
+                                ? await markJournalConflict(localId, serverId)
+                                : undefined;
+                            if (conflicted?.syncStatus === "conflict") {
                                 conflictIds.add(serverId);
+                                const conflict: JournalConflict = {
+                                    id: conflicted._id,
+                                    serverVersion: err.data.serverVersion,
+                                    serverEntry: err.data.serverEntry,
+                                    clientPayload: {
+                                        title: conflicted.title,
+                                        scriptureRef: conflicted.scriptureRef,
+                                        content: conflicted.content,
+                                        tags: conflicted.tags,
+                                    },
+                                };
+                                set({ conflict });
+                                newlyDetectedConflict = conflict;
                             }
-                            const conflict: JournalConflict = {
-                                id: entry._id,
-                                serverVersion: err.data.serverVersion,
-                                serverEntry: err.data.serverEntry,
-                                clientPayload: basePayload,
-                            };
-                            set({ conflict });
-                            newlyDetectedConflict = conflict;
                             continue;
                         }
                         throw err;
@@ -472,11 +579,11 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
 
                 if (entry.syncStatus === "pending_delete") {
                     if (!serverId) {
-                        await updateLocalJournalMeta(localId, { syncStatus: "synced" });
                         continue;
                     }
                     await apiDelete(`/journals/${serverId}`, true, SYNC_TIMEOUT_MS);
-                    await updateLocalJournalMeta(localId, { syncStatus: "synced", deleted: true });
+                    if (generation !== syncGeneration) return;
+                    await acknowledgeJournalStatus(localId, entry.localRevision ?? 0, "pending_delete", { syncStatus: "synced", deleted: true });
                     continue;
                 }
 
@@ -491,13 +598,34 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
                         true,
                         SYNC_TIMEOUT_MS
                     );
-                    await upsertJournalFromServer(restored);
+                    if (generation !== syncGeneration) return;
+                    const restoredLocal = await acknowledgeJournalRestore(
+                        localId,
+                        entry.localRevision ?? 0,
+                        restored,
+                        sameCreatePayload(basePayload, restored)
+                    );
+                    if (restoredLocal?.syncStatus === "conflict") {
+                        const conflict: JournalConflict = {
+                            id: restoredLocal.serverId ?? restored._id,
+                            serverVersion: restored.version,
+                            serverEntry: restored,
+                            clientPayload: {
+                                title: restoredLocal.title,
+                                scriptureRef: restoredLocal.scriptureRef,
+                                content: restoredLocal.content,
+                                tags: restoredLocal.tags ?? [],
+                            },
+                        };
+                        conflictIds.add(conflict.id);
+                        set({ conflict });
+                        newlyDetectedConflict = conflict;
+                    }
                     continue;
                 }
 
                 if (entry.syncStatus === "pending_permanent_delete") {
                     if (!serverId) {
-                        await deleteLocalJournal(localId);
                         continue;
                     }
                     await apiDelete(
@@ -505,22 +633,71 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
                         true,
                         SYNC_TIMEOUT_MS
                     );
-                    await deleteLocalJournal(localId);
+                    if (generation !== syncGeneration) return;
+                    await deleteLocalJournalIfCurrent(localId, entry.localRevision ?? 0, "pending_permanent_delete");
                 }
             }
 
             const active = await apiGet("/journals", true, SYNC_TIMEOUT_MS);
+            if (generation !== syncGeneration) return;
             const deleted = await apiGet("/journals/trash", true, SYNC_TIMEOUT_MS);
+            if (generation !== syncGeneration) return;
             const downloadedById = new Map<string, JournalEntry>();
             for (const entry of [...active, ...deleted]) {
                 downloadedById.set(entry._id, entry);
+            }
+            const tombstones = (await getPendingLocalJournals()).filter(
+                (entry) => entry.syncStatus === "pending_permanent_delete" && !entry.serverId
+            );
+            const removedRemoteIds = new Set<string>();
+            for (const tombstone of tombstones) {
+                const match = [...downloadedById.values()].find(
+                    (entry) => entry.clientId === (tombstone.localId ?? tombstone._id)
+                );
+                if (!match) continue;
+                await apiDelete(`/journals/${match._id}/permanent`, true, SYNC_TIMEOUT_MS);
+                if (generation !== syncGeneration) return;
+                await deleteLocalJournalIfCurrent(
+                    tombstone.localId ?? tombstone._id,
+                    tombstone.localRevision ?? 0,
+                    "pending_permanent_delete"
+                );
+                removedRemoteIds.add(match._id);
+                downloadedById.delete(match._id);
+            }
+            const pendingDeletes = (await getPendingLocalJournals()).filter(
+                (entry) => entry.syncStatus === "pending_delete" && !entry.serverId
+            );
+            for (const pendingDelete of pendingDeletes) {
+                const match = [...downloadedById.values()].find(
+                    (entry) => entry.clientId === (pendingDelete.localId ?? pendingDelete._id)
+                );
+                if (!match) continue;
+                await apiDelete(`/journals/${match._id}`, true, SYNC_TIMEOUT_MS);
+                if (generation !== syncGeneration) return;
+                await acknowledgeJournalStatus(
+                    pendingDelete.localId ?? pendingDelete._id,
+                    pendingDelete.localRevision ?? 0,
+                    "pending_delete",
+                    { syncStatus: "synced", deleted: true }
+                );
+                removedRemoteIds.add(match._id);
+                downloadedById.delete(match._id);
+            }
+            for (const entry of [...active, ...deleted]) {
+                if (removedRemoteIds.has(entry._id)) continue;
                 if (conflictIds.has(entry._id)) continue;
                 await upsertJournalFromServer(entry);
+                if (generation !== syncGeneration) return;
             }
 
+            const currentConflicts = (await getPendingLocalJournals()).filter(
+                (entry) => entry.syncStatus === "conflict"
+            );
+            if (generation !== syncGeneration) return;
             const conflictEntry =
-                persistedConflicts.find((entry) => entry._id === activeConflictId) ??
-                persistedConflicts[0];
+                currentConflicts.find((entry) => entry._id === activeConflictId) ??
+                currentConflicts[0];
             const conflictServer = conflictEntry?.serverId
                 ? downloadedById.get(conflictEntry.serverId)
                 : undefined;
@@ -547,17 +724,24 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
                     : null;
 
             const localActive = await getLocalJournals(false);
+            if (generation !== syncGeneration) return;
             const localTrash = await getLocalJournals(true);
+            if (generation !== syncGeneration) return;
+            const merged = mergeFreshRows(
+                [...localActive, ...localTrash],
+                [...get().journals, ...get().trash]
+            );
             set({
-                journals: localActive,
-                trash: localTrash,
-                conflict: reconstructedConflict ?? newlyDetectedConflict ?? get().conflict,
+                journals: merged.filter((entry) => !entry.deleted),
+                trash: merged.filter((entry) => entry.deleted && entry.syncStatus !== "pending_permanent_delete"),
+                conflict: reconstructedConflict ?? (currentConflicts.length ? newlyDetectedConflict ?? get().conflict : null),
                 syncing: false,
                 lastSyncAt: new Date().toISOString(),
                 isOnline: true,
             });
             await useStreakStore.getState().recalculateFromEntries(localActive);
         } catch (err: any) {
+            if (generation !== syncGeneration) return;
             const message = err?.message ?? "Sync failed";
             set({
                 syncing: false,
@@ -567,6 +751,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
         }
     },
     reset: () => {
+        syncGeneration += 1;
         if (autosaveTimer) {
             clearTimeout(autosaveTimer);
             autosaveTimer = null;

@@ -215,8 +215,9 @@ export default function JournalEditor(props: EditorProps) {
 
     const existing: JournalEntry | undefined =
         props.mode === "edit"
-            ? journals.find(j => j._id === props.id || j.localId === props.id)
+            ? journals.find(j => j._id === props.id || j.serverId === props.id || j.localId === props.id)
             : undefined;
+    const editEntryId = props.mode === "edit" ? props.id : undefined;
 
     // Prevent overwriting user typing on rerenders
     const initialized = useRef(false);
@@ -493,8 +494,9 @@ export default function JournalEditor(props: EditorProps) {
 
     const conflictForEntry = useMemo(() => {
         if (!conflict || props.mode !== "edit") return null;
-        return conflict.id === props.id ? conflict : null;
-    }, [conflict, props.id, props.mode]);
+        const entryIds = [editEntryId, existing?._id, existing?.serverId, existing?.localId];
+        return entryIds.includes(conflict.id) ? conflict : null;
+    }, [conflict, editEntryId, existing?._id, existing?.localId, existing?.serverId, props.mode]);
 
     useEffect(() => {
         if (conflictForEntry) {
@@ -575,7 +577,8 @@ export default function JournalEditor(props: EditorProps) {
         setHistoryOpen(true);
         setHistoryLoading(true);
         try {
-            const data = await apiGet(`/journals/${props.id}/versions`);
+            const serverId = existing?.serverId ?? existing?._id ?? props.id;
+            const data = await apiGet(`/journals/${serverId}/versions`);
             setVersions(data ?? []);
         } catch (err: any) {
             Alert.alert("Failed to load history", err?.message ?? "Unknown error");
@@ -610,11 +613,12 @@ export default function JournalEditor(props: EditorProps) {
         const snapshot = version?.snapshot;
         if (!snapshot) return;
         try {
+            const serverId = existing?.serverId ?? existing?._id ?? props.id;
             const restored = await apiPost(
-                `/journals/${props.id}/versions/${version.version}/restore`,
+                `/journals/${serverId}/versions/${version.version}/restore`,
                 {}
             );
-            replaceJournal(restored);
+            await replaceJournal(restored);
             applySnapshot(snapshot);
             clearConflict();
         } catch (err: any) {
