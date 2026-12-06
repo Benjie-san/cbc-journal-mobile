@@ -221,6 +221,10 @@ export default function JournalEditor(props: EditorProps) {
 
     // Prevent overwriting user typing on rerenders
     const initialized = useRef(false);
+    const editedValues = useRef<
+        Partial<Pick<JournalEntry, "title" | "scriptureRef" | "passageRef" | "tags">> &
+        Partial<JournalEntry["content"]>
+    >({});
 
     // LOCAL STATES
     const [title, setTitle] = useState("");
@@ -382,6 +386,29 @@ export default function JournalEditor(props: EditorProps) {
         content.prayer,
     ]);
 
+    const buildEditedPayload = useCallback((entry?: JournalEntry): Partial<JournalEntry> => {
+        const current = entry ?? useJournalStore.getState().journals.find(
+            (item) => item._id === editEntryId || item.serverId === editEntryId || item.localId === editEntryId
+        );
+        const edits = editedValues.current;
+        const currentContent = current?.content ?? {
+            question: "", observation: "", application: "", prayer: "",
+        };
+        return {
+            title: edits.title ?? current?.title,
+            scriptureRef: edits.scriptureRef ?? current?.scriptureRef,
+            // A displayed scriptureRef fallback is never copied into absent local passage data.
+            passageRef: edits.passageRef ?? current?.passageRef,
+            tags: edits.tags ?? current?.tags,
+            content: {
+                question: edits.question ?? currentContent.question,
+                observation: edits.observation ?? currentContent.observation,
+                application: edits.application ?? currentContent.application,
+                prayer: edits.prayer ?? currentContent.prayer,
+            },
+        };
+    }, [editEntryId]);
+
     const persistBeforeExit = useCallback(
         async (navigateBack: boolean) => {
             if (exitSaveInFlight.current) return;
@@ -414,13 +441,22 @@ export default function JournalEditor(props: EditorProps) {
                     }
                     return;
                 }
-                await updateJournal(props.id, {
-                    title,
-                    scriptureRef,
-                    passageRef: passageScriptureRef,
-                    tags,
-                    content,
-                });
+                if (!initialized.current) {
+                    if (navigateBack) leaveEditor();
+                    return;
+                }
+                if (Object.keys(editedValues.current).length === 0) {
+                    if (navigateBack) leaveEditor();
+                    return;
+                }
+                const current = useJournalStore.getState().journals.find(
+                    (entry) => entry._id === editEntryId || entry.serverId === editEntryId || entry.localId === editEntryId
+                ) ?? existing;
+                if (!current) {
+                    if (navigateBack) leaveEditor();
+                    return;
+                }
+                await updateJournal(editEntryId!, buildEditedPayload(current));
                 if (navigateBack) {
                     leaveEditor();
                 }
@@ -431,9 +467,11 @@ export default function JournalEditor(props: EditorProps) {
         [
             content,
             createJournal,
+            buildEditedPayload,
+            editEntryId,
+            existing,
             hasEntryContent,
             passageScriptureRef,
-            props.id,
             props.mode,
             router,
             scriptureRef,
@@ -505,6 +543,7 @@ export default function JournalEditor(props: EditorProps) {
     }, [conflictForEntry]);
 
     const onChangeField = (field: keyof typeof content, value: string) => {
+        editedValues.current[field] = value;
         setContent(prev => {
             const next = {
                 ...prev,
@@ -512,12 +551,7 @@ export default function JournalEditor(props: EditorProps) {
             };
 
             if (props.mode === "edit" && !conflictForEntry) {
-                autosaveJournal(props.id, {
-                    title,
-                    scriptureRef,
-                    tags,
-                    content: next,
-                });
+                autosaveJournal(props.id, buildEditedPayload());
             }
 
             return next;
@@ -525,30 +559,23 @@ export default function JournalEditor(props: EditorProps) {
     };
 
     const onChangeTitle = (value: string) => {
+        editedValues.current.title = value;
         setTitle(value);
         if (props.mode === "edit" && !conflictForEntry) {
-            autosaveJournal(props.id, {
-                title: value,
-                scriptureRef,
-                tags,
-                content,
-            });
+            autosaveJournal(props.id, buildEditedPayload());
         }
     };
 
     const onChangeScriptureRef = (value: string) => {
+        editedValues.current.scriptureRef = value;
         setScriptureRef(value);
         if (props.mode === "edit" && !conflictForEntry) {
-            autosaveJournal(props.id, {
-                title,
-                scriptureRef: value,
-                tags,
-                content,
-            });
+            autosaveJournal(props.id, buildEditedPayload());
         }
     };
 
     const onChangePassageScriptureRef = (value: string) => {
+        editedValues.current.passageRef = value;
         setPassageScriptureRef(value);
         if (props.mode === "edit") {
             void updatePassageRef(props.id, value);
@@ -561,14 +588,10 @@ export default function JournalEditor(props: EditorProps) {
             .split(",")
             .map(tag => tag.trim())
             .filter(Boolean);
+        editedValues.current.tags = nextTags;
         setTags(nextTags);
         if (props.mode === "edit" && !conflictForEntry) {
-            autosaveJournal(props.id, {
-                title,
-                scriptureRef,
-                tags: nextTags,
-                content,
-            });
+            autosaveJournal(props.id, buildEditedPayload());
         }
     };
 
@@ -588,6 +611,7 @@ export default function JournalEditor(props: EditorProps) {
     };
 
     const applySnapshot = (snapshot: JournalVersion["snapshot"]) => {
+        editedValues.current = {};
         const nextContent = snapshot?.content ?? {
             question: "",
             observation: "",
@@ -750,13 +774,9 @@ export default function JournalEditor(props: EditorProps) {
             setCreateSaving(false);
         }
         } else {
-        const ok = await updateJournal(props.id, {
-            title,
-            scriptureRef,
-            tags,
-            content,
-        });
-        if (ok) {
+        if (!initialized.current) return;
+        await persistBeforeExit(false);
+        if (initialized.current) {
             leaveEditor();
         }
         }

@@ -25,6 +25,8 @@ import { getSecureItem, setSecureItem } from "../storage/secureStorage";
 
 let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
 let syncGeneration = 0;
+let journalPublicationRevision = 0;
+let syncPromise: Promise<void> | null = null;
 const SYNC_TIMEOUT_MS = 2500;
 const AUTH_TIMEOUT_MS = 2500;
 
@@ -123,13 +125,16 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
     syncError: null,
 
     loadJournals: async () => {
+        const publicationAtStart = journalPublicationRevision;
         try {
             await initDb();
             const local = await getLocalJournals(false);
+            if (publicationAtStart !== journalPublicationRevision) return;
             set({ journals: local });
             await useStreakStore.getState().recalculateFromEntries(local);
         } catch (err) {
             console.error("Failed to load local journals:", err);
+            if (publicationAtStart !== journalPublicationRevision) return;
             set({ journals: [] });
         }
     },
@@ -166,6 +171,21 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
             j._id === id || j.localId === id
         );
         if (!journal) return false;
+
+        const currentContent = journal.content ?? {};
+        const nextContent = payload.content ?? currentContent;
+        const currentTags = journal.tags ?? [];
+        const nextTags = payload.tags ?? currentTags;
+        const sameContent = (["question", "observation", "application", "prayer"] as const)
+            .every((key) => (nextContent[key] ?? "") === (currentContent[key] ?? ""));
+        const sameTags = nextTags.length === currentTags.length &&
+            nextTags.every((tag, index) => tag === currentTags[index]);
+        if (
+            (payload.title ?? journal.title ?? "") === (journal.title ?? "") &&
+            (payload.scriptureRef ?? journal.scriptureRef ?? "") === (journal.scriptureRef ?? "") &&
+            (payload.passageRef ?? journal.passageRef ?? "") === (journal.passageRef ?? "") &&
+            sameTags && sameContent
+        ) return true;
 
         const localId = journal.localId ?? journal._id;
         const next: JournalEntry = {
@@ -411,7 +431,9 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
                 : get().trash.filter((j) => (j.localId ?? j._id) !== localId),
         });
     },
-    syncJournals: async () => {
+    syncJournals: () => {
+        if (syncPromise) return syncPromise;
+        const work = (async () => {
         if (get().syncing) return;
         const generation = syncGeneration;
         set({ syncing: true, syncError: null });
@@ -739,6 +761,7 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
                 lastSyncAt: new Date().toISOString(),
                 isOnline: true,
             });
+            journalPublicationRevision += 1;
             await useStreakStore.getState().recalculateFromEntries(localActive);
         } catch (err: any) {
             if (generation !== syncGeneration) return;
@@ -749,9 +772,17 @@ export const useJournalStore = create<JournalStore>((set, get) => ({
                 isOnline: false,
             });
         }
+        })();
+        syncPromise = work;
+        void work.finally(() => {
+            if (syncPromise === work) syncPromise = null;
+        });
+        return work;
     },
     reset: () => {
         syncGeneration += 1;
+        journalPublicationRevision += 1;
+        syncPromise = null;
         if (autosaveTimer) {
             clearTimeout(autosaveTimer);
             autosaveTimer = null;

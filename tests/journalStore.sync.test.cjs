@@ -26,6 +26,7 @@ function createHarness() {
   let putImplementation;
   let getImplementation;
   let deleteImplementation;
+  let localGetImplementation;
 
   const clone = (value) => JSON.parse(JSON.stringify(value));
   const database = {
@@ -36,6 +37,7 @@ function createHarness() {
         .map(clone);
     },
     async getLocalJournals(deleted = false) {
+      if (localGetImplementation) return localGetImplementation(deleted);
       return [...localRows.values()]
         .filter((entry) => entry.deleted === deleted)
         .map(clone);
@@ -233,6 +235,7 @@ function createHarness() {
     setPutImplementation(fn) { putImplementation = fn; },
     setGetImplementation(fn) { getImplementation = fn; },
     setDeleteImplementation(fn) { deleteImplementation = fn; },
+    setLocalGetImplementation(fn) { localGetImplementation = fn; },
   };
 }
 
@@ -852,4 +855,84 @@ test("a failed sync completing after reset cannot overwrite reset state", async 
   assert.equal(harness.store.getState().isOnline, true);
   assert.equal(harness.store.getState().syncing, false);
   assert.equal(harness.store.getState().journals.length, 0);
+});
+
+test("unchanged editor saves are no-ops for synced and conflicted rows", async () => {
+  const harness = createHarness();
+  for (const syncStatus of ["synced", "conflict"]) {
+    const entry = {
+      ...clone(localConflict),
+      syncStatus,
+      updatedAt: "2026-02-01T00:00:00.000Z",
+      lastSavedAt: "2026-02-01T00:00:00.000Z",
+      localRevision: 4,
+      content: { question: "", observation: "", application: "", prayer: "" },
+    };
+    harness.store.setState({ journals: [entry] });
+    assert.equal(await harness.store.getState().updateJournal(entry.localId, {
+      title: entry.title,
+      scriptureRef: entry.scriptureRef,
+      passageRef: entry.passageRef,
+      tags: entry.tags,
+      content: { question: "", observation: "", application: "", prayer: "" },
+    }), true);
+    assert.equal(harness.localRows.size, 0);
+    assert.equal(harness.store.getState().journals[0].syncStatus, syncStatus);
+    assert.equal(harness.store.getState().journals[0].localRevision, 4);
+    assert.equal(harness.store.getState().journals[0].updatedAt, entry.updatedAt);
+    assert.equal(harness.store.getState().journals[0].lastSavedAt, entry.lastSavedAt);
+  }
+});
+
+test("concurrent initial sync callers await one deferred request", async () => {
+  const harness = createHarness();
+  const response = deferred();
+  harness.setGetImplementation((url) => url === "/journals" ? response.promise : []);
+  const first = harness.store.getState().syncJournals();
+  const second = harness.store.getState().syncJournals();
+  assert.equal(first, second);
+  response.resolve([clone(serverConflict)]);
+  await Promise.all([first, second]);
+  assert.equal(harness.calls.gets.filter((url) => url === "/journals").length, 1);
+  assert.equal(harness.store.getState().journals[0].title, serverConflict.title);
+});
+
+test("a local read started before sync cannot erase newly published journals", async () => {
+  const harness = createHarness();
+  const delayedLoad = deferred();
+  let localReads = 0;
+  harness.setLocalGetImplementation(async (deleted) => {
+    if (deleted) return [];
+    localReads += 1;
+    if (localReads === 1) return delayedLoad.promise;
+    return [...harness.localRows.values()].filter((entry) => !entry.deleted).map(clone);
+  });
+  const loading = harness.store.getState().loadJournals();
+  harness.setGetImplementation((url) => url === "/journals" ? [clone(serverConflict)] : []);
+  await harness.store.getState().syncJournals();
+  delayedLoad.resolve([]);
+  await loading;
+  assert.equal(harness.store.getState().journals[0].title, serverConflict.title);
+});
+
+test("reset detaches an old sync without letting its completion clear the new shared attempt", async () => {
+  const harness = createHarness();
+  const oldResponse = deferred();
+  const freshResponse = deferred();
+  harness.setGetImplementation((url) => url === "/journals" ? oldResponse.promise : []);
+  const oldSync = harness.store.getState().syncJournals();
+  await new Promise((resolve) => setImmediate(resolve));
+  harness.store.getState().reset();
+
+  harness.setGetImplementation((url) => url === "/journals" ? freshResponse.promise : []);
+  const freshSync = harness.store.getState().syncJournals();
+  await new Promise((resolve) => setImmediate(resolve));
+  oldResponse.resolve([]);
+  await oldSync;
+  assert.equal(harness.store.getState().syncing, true);
+  assert.equal(harness.store.getState().syncJournals(), freshSync);
+  freshResponse.resolve([clone(serverConflict)]);
+  await freshSync;
+  assert.equal(harness.store.getState().journals[0].title, serverConflict.title);
+  assert.equal(harness.store.getState().syncing, false);
 });

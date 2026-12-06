@@ -415,3 +415,37 @@ test("explicit history replacement keeps the local row identity so the next edit
     assert.equal(guarded.title, "Edited after restore", "an old explicit restore revision cannot replace a later edit");
   } finally { database.close(); }
 });
+
+test("unchanged and repeated journal saves preserve the complete SQLite row", async () => {
+  const { db, database } = loadDb(false);
+  const api = {
+    async apiGet() { return []; }, async apiDelete() {},
+    async apiPost() { return {}; }, async apiPut() { return {}; },
+  };
+  try {
+    await db.initDb();
+    insert(database, row({ sync_status: "synced", local_revision: 5 }));
+    const store = loadStore(db, api);
+    await store.getState().loadJournals();
+    const initial = database.prepare("SELECT * FROM journals WHERE local_id = ?").get("local-a");
+    const entry = store.getState().journals[0];
+
+    await store.getState().updateJournal(entry._id, {
+      title: entry.title,
+      scriptureRef: entry.scriptureRef,
+      passageRef: entry.passageRef,
+      tags: entry.tags,
+      content: entry.content,
+    });
+    assert.deepEqual(database.prepare("SELECT * FROM journals WHERE local_id = ?").get("local-a"), initial);
+
+    await store.getState().updateJournal(entry._id, { title: "Edited title" });
+    const afterEdit = database.prepare("SELECT * FROM journals WHERE local_id = ?").get("local-a");
+    assert.equal(afterEdit.title, "Edited title");
+    assert.equal(afterEdit.sync_status, "pending_update");
+    assert.equal(afterEdit.local_revision, initial.local_revision + 1);
+
+    await store.getState().updateJournal(entry._id, { title: "Edited title" });
+    assert.deepEqual(database.prepare("SELECT * FROM journals WHERE local_id = ?").get("local-a"), afterEdit);
+  } finally { database.close(); }
+});
